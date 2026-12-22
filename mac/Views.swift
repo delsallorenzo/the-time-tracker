@@ -23,7 +23,7 @@ let slotNS = slotHex.map { hex in
     func color(_ name: String) -> Color { Color(nsColor: nsColor(name)) }
 
     /// Il filtro della sidebar in Stats: il resto si attenua.
-    func lit(_ name: String) -> Bool { filter == nil || filterNames.contains(name) }
+    func lit(_ name: String) -> Bool { filter.isEmpty || filterNames.contains(name) }
 
     var periodWord: String {
         ["weekly": "this week", "monthly": "this month"][period] ?? (offset == 0 ? "today" : "this day")
@@ -103,7 +103,7 @@ struct ColorDot: View {
     let name: String
 
     var body: some View {
-        let dot = Dot(color: store.color(name), outlined: store.filter == name)
+        let dot = Dot(color: store.color(name), outlined: store.filter.contains(name))
         if name == "other" {  // grigio = senza progetto, sempre
             dot.frame(width: 16)
         } else {
@@ -318,6 +318,13 @@ func payload(_ items: [Item]) -> String {
     String(decoding: (try? JSONEncoder().encode(items)) ?? Data(), as: UTF8.self)
 }
 
+/// I container trascinati, senza doppioni: la lista puo' consegnare una riga per volta, ognuna con tutta la selezione.
+func draggedContainers(_ strs: [String]) -> [String] {
+    var seen: Set<String> = []
+    return strs.flatMap { $0.split(separator: "\n") }.filter { $0.hasPrefix("container:") }.map { String($0.dropFirst(10)) }
+        .filter { seen.insert($0).inserted }
+}
+
 /// Zona di rilascio: container esistente, oppure nil = "+ New container" (chiede il nome).
 struct DropTarget: ViewModifier {
     @ObservedObject var store: Store
@@ -330,10 +337,10 @@ struct DropTarget: ViewModifier {
                 .opacity(targeted ? 1 : 0))
             .dropDestination(for: String.self) { strs, _ in
                 // un container trascinato su un altro: raggruppamento
-                let moved = strs.filter { $0.hasPrefix("container:") }.map { String($0.dropFirst(10)) }
+                let moved = draggedContainers(strs)
                 if !moved.isEmpty {
                     guard let c = container else { return false }
-                    moved.filter { $0 != c }.forEach { store.group($0, under: c) }
+                    store.group(moved, under: c)
                     return true
                 }
                 let always = NSEvent.modifierFlags.contains(.shift)
@@ -370,24 +377,37 @@ struct InlineField: View {
 struct ContainerMenu: View {
     @ObservedObject var store: Store
     let b: Bucket
+    var folder = false
 
     var body: some View {
-        if b.name != ignored {
-            Button("Rename…") { store.editing = .rename(b.name) }
-        }
-        if b.name != "other" && b.name != ignored {
-            if (b.archived ?? "").isEmpty {
-                Button("Archive") { store.archive(b.name, true) }
-            } else {
-                Button("Unarchive") { store.archive(b.name, false) }
+        let names = store.containers(at: folder ? "group:" + b.name : b.name), real = b.name != "other" && b.name != ignored
+        let picked = (store.summary?.containers ?? []).filter { names.contains($0.name) }
+        if names.count > 1 {
+            if real && (b.archived ?? "").isEmpty {
+                Button("Group \(names.count) Under “\(b.name)”") { store.group(names, under: b.name) }
             }
-            if !(b.group ?? "").isEmpty {
-                Button("Remove from group") { store.group(b.name, under: nil) }
+            if picked.contains(where: { !($0.group ?? "").isEmpty }) {
+                Button("Remove from Folder") { store.group(picked.filter { !($0.group ?? "").isEmpty }.map(\.name), under: nil) }
             }
+            let on = picked.contains { ($0.archived ?? "").isEmpty }
+            Button("\(on ? "Archive" : "Unarchive") \(names.count) Containers") {
+                store.archive(picked.filter { ($0.archived ?? "").isEmpty == on }.map(\.name), on)
+            }
+        } else {
+            if folder { Button("Release Folder") { store.release(b.name) } }
+            if b.name != ignored { Button("Rename…") { store.editing = .rename(b.name) } }
+            if real {
+                if (b.archived ?? "").isEmpty {
+                    Button("Archive") { store.archive([b.name], true) }
+                } else {
+                    Button("Unarchive") { store.archive([b.name], false) }
+                }
+                if !(b.group ?? "").isEmpty { Button("Remove from Folder") { store.group([b.name], under: nil) } }
+            }
+            Divider()
+            Button("Export \(store.periodWord)…") { store.export(b.name, all: false) }
+            Button("Export all time…") { store.export(b.name, all: true) }
         }
-        Divider()
-        Button("Export \(store.periodWord)…") { store.export(b.name, all: false) }
-        Button("Export all time…") { store.export(b.name, all: true) }
     }
 }
 
@@ -396,13 +416,16 @@ struct ContainerMenu: View {
 /// Container: lista di sistema, ridimensionabile. La selezione e' il filtro.
 struct Sidebar: View {
     @ObservedObject var store: Store
+    @State private var hoverFolder: String?
 
     var body: some View {
         let rows = store.columns()[0]
-        List(selection: Binding<String?>(get: { store.filter ?? "all" }, set: { key in
-            guard let key else { return }
-            store.filter = key == "all" ? nil : key
-            store.sel = rows.firstIndex { Self.key($0) == key }.map { (0, $0) }
+        List(selection: Binding<Set<String>>(get: { store.filter.isEmpty ? ["all"] : store.filter }, set: { keys in
+            // All sta da solo: scelto insieme ad altri vince l'ultimo arrivato
+            store.filter = keys.contains("all") && !store.filter.isEmpty ? [] : keys.subtracting(["all"])
+            guard keys.count == 1, let i = rows.firstIndex(where: { Self.key($0) == keys.first }) else { return }
+            store.sel = (0, i)
+            store.sideAnchor = i
         })) {
             Section("Containers") {
                 ForEach(Array(rows.enumerated()), id: \.offset) { i, row in cell(row, i) }
@@ -430,18 +453,23 @@ struct Sidebar: View {
             }
             .tag("all")
             .dropDestination(for: String.self) { strs, _ in  // container su All = esce dal gruppo
-                let moved = strs.filter { $0.hasPrefix("container:") }.map { String($0.dropFirst(10)) }
-                moved.forEach { store.group($0, under: nil) }
+                let moved = draggedContainers(strs)
+                store.group(moved, under: nil)
                 return !moved.isEmpty
             }
         case .cgroup(let name, let secs):
             line(secs: secs) {
                 Image(systemName: "folder").frame(width: 16)
                 Text(name).fontWeight(.medium).lineLimit(1)
+                if hoverFolder == name {
+                    Button { store.release(name) } label: { Image(systemName: "folder.badge.minus") }
+                        .buttonStyle(.borderless).help("Release folder: its containers stay").accessibilityLabel("Release folder \(name)")
+                }
             }
+            .onHover { hoverFolder = $0 ? name : hoverFolder == name ? nil : hoverFolder }
             .modifier(DropTarget(store: store, container: name))
             .contextMenu {
-                if let b = store.summary?.containers.first(where: { $0.name == name }) { ContainerMenu(store: store, b: b) }
+                if let b = store.summary?.containers.first(where: { $0.name == name }) { ContainerMenu(store: store, b: b, folder: true) }
             }
             .tag("group:" + name)
         case .container(let b, let child):
@@ -461,7 +489,7 @@ struct Sidebar: View {
             .opacity(b.name == ignored ? 0.6 : 1)
             .modifier(DropTarget(store: store, container: b.name))
             .contextMenu { ContainerMenu(store: store, b: b) }
-            .draggable("container:" + b.name)  // su un altro container = raggruppa; su All = toglie
+            .draggable(store.containers(at: b.name).map { "container:" + $0 }.joined(separator: "\n"))  // su un altro container = raggruppa; su All = toglie
             .tag(b.name)
         case .group(let key, let count, let secs):
             line(secs: secs) {

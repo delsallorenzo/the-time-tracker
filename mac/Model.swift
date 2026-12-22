@@ -66,7 +66,7 @@ func shortPath(_ p: String) -> String {
     @Published var message: String?
     @Published var error: String?
     @Published var editing: Editing?
-    @Published var filter: String?               // nil = All
+    @Published var filter: Set<String> = []      // container scelti nella sidebar ("group:nome" = cartella); vuoto = All
     @Published var expanded: Set<String> = []    // gruppi < 2m aperti (chiave: kind o "app:Nome")
     @Published var collapsedApps = Set(UserDefaults.standard.stringArray(forKey: "collapsedApps") ?? []) {
         didSet { UserDefaults.standard.set(Array(collapsedApps), forKey: "collapsedApps") }
@@ -75,6 +75,7 @@ func shortPath(_ p: String) -> String {
     /// Voci selezionate (Item.key), come nel Finder: clic una, ⌘ aggiunge o toglie, ⇧ fino a qui.
     @Published var picked: Set<String> = []
     private var anchor: String?         // da dove parte ⇧
+    var sideAnchor: Int?                // lo stesso, nella sidebar
     private var base: Set<String> = []  // cosa c'era prima di ⇧
     /// Colori scelti a mano (container -> posto nella tavolozza); gli altri seguono l'ordine nel file.
     @Published var colors = UserDefaults.standard.dictionary(forKey: "colors") as? [String: Int] ?? [:] {
@@ -229,7 +230,7 @@ func shortPath(_ p: String) -> String {
         period = "daily"
         offset = -max(0, days)
         followPeriod()
-        filter = nil
+        filter = []
         sel = nil
         unpick()
         layout = "columns"  // didSet ricarica
@@ -257,16 +258,35 @@ func shortPath(_ p: String) -> String {
     func items(_ kind: String) -> [Item] {
         (summary?.items ?? []).filter {
             // il Finder senza una cartella aperta sta con le cartelle, non fra le app: il suo tempo e' gia' li'
-            ($0.app == "Finder" ? "path" : $0.kind) == kind && (filter == nil ? $0.container != ignored : filterNames.contains($0.container))
+            ($0.app == "Finder" ? "path" : $0.kind) == kind && (filter.isEmpty ? $0.container != ignored : filterNames.contains($0.container))
         }
     }
 
-    /// Container mostrati dal filtro: uno solo, o un raggruppamento intero ("group:nome").
+    /// Container mostrati dal filtro; una cartella vale per tutti i suoi.
     var filterNames: Set<String> {
-        guard let f = filter else { return [] }
-        guard f.hasPrefix("group:") else { return [f] }
-        let name = String(f.dropFirst(6))
-        return Set([name] + (summary?.containers ?? []).filter { $0.group == name }.map(\.name))
+        Set(filter.flatMap { f -> [String] in
+            guard f.hasPrefix("group:") else { return [f] }
+            let name = String(f.dropFirst(6))
+            return [name] + inFolder(name)
+        })
+    }
+
+    /// I container dentro una cartella (senza il capogruppo che le da' il nome).
+    func inFolder(_ name: String) -> [String] { (summary?.containers ?? []).filter { $0.group == name }.map(\.name) }
+
+    static func filterKey(_ row: Row) -> String? {
+        switch row {
+        case .container(let b, _): return b.name
+        case .cgroup(let name, _): return "group:" + name
+        default: return nil
+        }
+    }
+
+    /// Su quali container agisce un gesto su questa riga: tutti i selezionati se ne fa parte, altrimenti lei.
+    func containers(at key: String) -> [String] {
+        guard filter.count > 1, filter.contains(key) else { return [key.hasPrefix("group:") ? String(key.dropFirst(6)) : key] }
+        let names = filterNames
+        return (summary?.containers ?? []).map(\.name).filter { names.contains($0) && $0 != "other" && $0 != ignored }
     }
 
     func columns() -> [[Row]] {
@@ -442,9 +462,7 @@ func shortPath(_ p: String) -> String {
         default: sel = (col, index)
         }
         switch row {
-        case .all: filter = nil
-        case .container(let b, _): filter = b.name
-        case .cgroup(let name, _): filter = "group:" + name
+        case .all, .container, .cgroup: filter = Self.filterKey(row).map { [$0] } ?? []
         case .group(let key, _, _): toggle(key)
         case .app(let name, _, _):
             if collapsedApps.contains(name) { collapsedApps.remove(name) } else { collapsedApps.insert(name) }
@@ -479,8 +497,8 @@ func shortPath(_ p: String) -> String {
             move(pickedItems, to: ignored, always: shift)
             return true
         case 53:  // esc
-            if picked.isEmpty { return false }
-            unpick()
+            if picked.isEmpty && filter.count < 2 { return false }
+            if picked.isEmpty { filter = [] } else { unpick() }
             return true
         default:
             return false
@@ -488,12 +506,9 @@ func shortPath(_ p: String) -> String {
         guard cols[c].indices.contains(r) else { return true }
         if shift && c > 0 && (code == 125 || code == 126) { extend(to: r, col: c) } else { pick(cols[c][r], col: c, index: r) }
         if c == 0 {  // nella colonna container la selezione è il filtro
-            switch cols[0][r] {
-            case .container(let b, _): filter = b.name
-            case .cgroup(let name, _): filter = "group:" + name
-            case .all: filter = nil
-            default: break
-            }
+            if !shift || sideAnchor == nil { sideAnchor = r }
+            let a = sideAnchor!
+            filter = Set(cols[0].indices.filter { (min(a, r)...max(a, r)).contains($0) }.compactMap { Self.filterKey(cols[0][$0]) })
         }
         return true
     }
@@ -519,14 +534,22 @@ func shortPath(_ p: String) -> String {
         }
         if cmds.isEmpty { return }
         unpick()
+        batch(cmds) { "moved \($0) items to '\(self.display(container))'" }
+    }
+
+    /// Piu' comandi come una modifica sola: una copia di sicurezza, un ⌘Z.
+    private func batch(_ cmds: [[String]], _ say: @escaping (Int) -> String) {
+        if cmds.isEmpty { return }
         enqueue {
-            var moved = 0, last = "", failed: String?
+            var done = 0, last = "", failed: String?
             for args in cmds {
-                last = await self.run(args + (moved > 0 ? ["--no-backup"] : []))
-                if last.hasPrefix("moved") || last.contains("now always goes to") { moved += 1 } else { failed = failed ?? last }
+                last = await self.run(args + (done > 0 ? ["--no-backup"] : []))
+                let ok = last.hasPrefix("moved") || last.hasPrefix("archived")
+                    || ["now always goes to", "is now grouped", "no longer grouped", "is active again"].contains(where: last.contains)
+                if ok { done += 1 } else { failed = failed ?? last }
             }
-            if moved > 0 { self.undoable += 1 }
-            self.show(cmds.count == 1 ? last : "moved \(moved) items to '\(self.display(container))'" + (failed.map { ". Not moved: \(cmds.count - moved) (\($0))" } ?? ""))
+            if done > 0 { self.undoable += 1 }
+            self.show(cmds.count == 1 ? last : say(done) + (failed.map { ". Not done: \(cmds.count - done) (\($0))" } ?? ""))
         }
     }
 
@@ -571,7 +594,10 @@ func shortPath(_ p: String) -> String {
         }
     }
 
-    func archive(_ name: String, _ on: Bool) { counted(["containers", on ? "archive" : "unarchive", name]) }
+    func archive(_ names: [String], _ on: Bool) {
+        filter = []  // le righe si spostano: niente filtro su qualcosa che non si vede piu'
+        batch(names.map { ["containers", on ? "archive" : "unarchive", $0] }) { "\(on ? "archived" : "unarchived") \($0) containers" }
+    }
 
     /// Scrittura che ⌘Z puo' annullare (se ttt non ha risposto con un errore).
     private func counted(_ args: [String]) {
@@ -600,10 +626,15 @@ func shortPath(_ p: String) -> String {
         }
     }
 
-    /// Container trascinato su un altro: raggruppamento (vuoto = esce dal gruppo).
-    func group(_ child: String, under parent: String?) {
-        counted(["containers"] + (parent.map { ["group", child, $0] } ?? ["ungroup", child]))
+    /// Container in una cartella, quella di `parent` (nil = fuori).
+    func group(_ names: [String], under parent: String?) {
+        filter = []
+        let cmds = names.filter { $0 != parent }.map { n in parent.map { ["containers", "group", n, $0] } ?? ["containers", "ungroup", n] }
+        batch(cmds) { n in parent.map { "grouped \(n) containers under \($0)" } ?? "took \(n) containers out of their folder" }
     }
+
+    /// Scioglie una cartella: i container restano, uno per riga.
+    func release(_ folder: String) { group(inFolder(folder), under: nil) }
 
     /// Solo le mosse fatte da questa finestra: mai tornare a backup vecchi di giorni.
     func undo() {

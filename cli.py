@@ -559,7 +559,7 @@ def _set_group(current, child, parent):
         current[child].append({"type": "group", "value": parent})
 
 
-def containers_group(path, child, parent):
+def containers_group(path, child, parent, backup=True):
     """Mette `child` (e i suoi) nel raggruppamento di `parent`; parent vuoto = toglie."""
     current = load_simple_yaml(path)
     for n in (child, parent) if parent else (child,):
@@ -572,7 +572,8 @@ def containers_group(path, child, parent):
         parent = groups.get(parent, parent)  # un solo livello: si va sotto il capogruppo
         if parent == child:
             return f"can't group '{child}' under itself"
-    _backup_containers(path)
+    if backup:
+        _backup_containers(path)
     for n, g in groups.items():
         if g == child and parent:
             _set_group(current, n, parent)  # i suoi vengono con lui
@@ -620,14 +621,15 @@ def containers_rename(path, old, new, merge=False):
     return f"renamed '{old}' to '{new}' ({len(renamed[new])} rules)"
 
 
-def containers_archive(path, name, on=True):
+def containers_archive(path, name, on=True, backup=True):
     """Archivia (regole spente da oggi) o riattiva un container. Nessun dato cancellato."""
     current = load_simple_yaml(path)
     if name in ("other", IGNORED):
         return f"can't archive '{name}'"
     if name not in current:
         return f"no container '{name}'"
-    _backup_containers(path)
+    if backup:
+        _backup_containers(path)
     current[name] = [r for r in current[name] if r.get("type") != "archived"]
     today = time.strftime("%Y-%m-%d")
     if on:
@@ -775,7 +777,8 @@ def move_period(cpath, kind, key, container, frm, to, backup=True):
 
 def containers_cmd(args, path=None):
     """Dispatch di `ttt containers ...`."""
-    args = list(args)
+    backup = "--no-backup" not in args  # voci successive di una selezione: un solo undo per tutte
+    args = [a for a in args if a != "--no-backup"]
     sub = args.pop(0) if args and not args[0].startswith("-") else "ls"
     if sub in ("ls", "list"):
         return containers_list(path)
@@ -788,7 +791,7 @@ def containers_cmd(args, path=None):
     if sub in ("archive", "unarchive"):
         if not args:
             return "usage: containers archive|unarchive NAME"
-        return containers_archive(path or containers_path(), args[0], sub == "archive")
+        return containers_archive(path or containers_path(), args[0], sub == "archive", backup)
     if sub == "rename":
         if len(args) < 2:
             return "usage: containers rename OLD NEW"
@@ -796,7 +799,7 @@ def containers_cmd(args, path=None):
     if sub in ("group", "ungroup"):
         if len(args) < (2 if sub == "group" else 1):
             return "usage: containers group CHILD PARENT | containers ungroup CHILD"
-        return containers_group(path or containers_path(), args[0], args[1] if sub == "group" else "")
+        return containers_group(path or containers_path(), args[0], args[1] if sub == "group" else "", backup)
     if sub == "new":
         path = path or containers_path()
         name = (args[0] if args else "").strip()

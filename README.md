@@ -101,7 +101,10 @@ highlight it); "All" clears the filter.
 - A filled dot means the item goes there by a rule (always); a ring means it was moved only for
   the period you're looking at; groups have no
   dot: drag them to move all their files.
-- Drag a container onto another to group them (one level); drag it onto "All" to ungroup.
+- Drag a container onto another to put them in a folder (one level); drag it onto "All" to take it
+  out. "Release folder" (the button on the folder, or right-click) takes them all out.
+- `⌘ click` / `⇧ click` select several containers: you see the items of all of them, and dragging
+  or right-clicking acts on all.
 
 Drag an item onto a container to move it **only for the day/week/month you're looking at**;
 hold **⇧** while dropping to make it a rule (always, history included).

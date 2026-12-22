@@ -72,3 +72,16 @@ def test_json_has_group(tmp_path, monkeypatch):
     d = json.loads(cli.run_cli(["daily", "--json"], db=db))
     assert {c["name"]: c["group"] for c in d["containers"]} == {
         "acme": "", "beta": "acme", "gamma": "", "other": "", "ignored": ""}
+
+
+def test_release_folder_is_one_undo(tmp_path, monkeypatch):
+    import cli
+    monkeypatch.setattr(cli, "history_dir", lambda: str(tmp_path / "h"))
+    c = tmp_path / "containers.yaml"
+    c.write_text("a: []\nb: [{type: group, value: a}]\nd: [{type: group, value: a}]\n")
+    before = cli.load_simple_yaml(str(c))
+    cli.containers_cmd(["ungroup", "b"], str(c))
+    cli.containers_cmd(["ungroup", "d", "--no-backup"], str(c))
+    assert cli.container_groups(cli.load_simple_yaml(str(c))) == {}
+    cli.containers_undo(str(c))
+    assert cli.load_simple_yaml(str(c)) == before
