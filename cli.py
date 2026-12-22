@@ -1942,6 +1942,8 @@ def install_app():
         info = f.read().replace("__REPO__", BASE).replace("__PYTHON__", sys.executable)
     with open(os.path.join(contents, "Info.plist"), "w") as f:
         f.write(info)
+    # firma ad hoc rifatta a ogni copia: quella vecchia non vale per i file nuovi
+    subprocess.run(["codesign", "--force", "--deep", "-s", "-", app], capture_output=True)
     return app
 
 

@@ -55,6 +55,9 @@ def test_install_app_bundle(tmp_path):
     info = open(os.path.join(app, "Contents", "Info.plist")).read()
     assert "__" not in info and cli.BASE in info and sys.executable in info
     assert "The Time Tracker" in info and os.path.exists(os.path.join(app, "Contents", "Resources", "AppIcon.icns"))
+    if sys.platform == "darwin":  # firma valida anche dopo la copia dei file
+        import subprocess
+        assert subprocess.run(["codesign", "--verify", "--deep", "--strict", app]).returncode == 0
 
 
 def test_menubar_on_runs_the_app(tmp_path):
