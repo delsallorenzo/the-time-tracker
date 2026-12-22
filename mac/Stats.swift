@@ -1,207 +1,190 @@
-import Charts
 import SwiftUI
 
-struct Bar: Codable, Hashable { let label: String; let assigned, other: Int }
 struct DayAvg: Codable, Hashable { let day: String; let avg: Int }
 struct Top: Codable, Hashable { let kind, value: String; let secs: Int }
 struct Stats: Codable {
-    let total, active_days, avg_active_day: Int
-    let bars: [Bar]
-    let by_container: [Bucket]
     let by_weekday: [DayAvg]
     let top: [Top]
 }
-struct HeatDay: Codable { let date: String; let secs: Int }
-struct Heat: Codable { let days: [HeatDay] }
+struct HeatDay: Codable { let date: String; let secs: Int; let slots: [Int] }  // 24 ore: indice in names, -1 = vuota
+struct Heat: Codable { let from, to, first: String; let names: [String]; let days: [HeatDay] }
 
 struct StatsView: View {
     @ObservedObject var store: Store
 
     var body: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 12) {
-                quad("Overview") { totals }
-                quad("By container · Avg by weekday (active days)") { shares }
+        HStack(spacing: 12) {  // riempie la finestra: meta' e meta', a tutta altezza
+            panel { DotMatrix(store: store) }
+            VStack(spacing: 12) {
+                panel { section("Top items") { top } }
+                panel { section("Average by weekday") { weekdays } }.frame(height: 206)
             }
-            HStack(spacing: 12) {
-                quad("Top items") { top }
-                quad(heatTitle) { HeatmapView(store: store) }
-            }
+            .frame(maxWidth: .infinity)
         }
-        .padding(12)
+        .padding(.horizontal, 16).padding(.bottom, 16)
     }
 
-    var heatTitle: String {
-        let days = store.heat?.days ?? []
-        return "Last 12 months · \(days.reduce(0) { $0 + $1.secs } / 3600)h · \(days.count) days"
+    func panel<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        content()
+            .padding(12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
     }
 
-    func quad<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+    func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(title).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             content().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
     }
 
-    @ViewBuilder var totals: some View {
-        if let st = store.stats {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 28) {
-                    kpi("Total", fmtDur(st.total))
-                    kpi("Avg / active day", fmtDur(st.avg_active_day))
-                    kpi("Active days", "\(st.active_days)")
-                }
-                Chart {
-                    ForEach(st.bars, id: \.label) { b in
-                        BarMark(x: .value("When", b.label), y: .value("Hours", Double(b.assigned) / 3600))
-                            .foregroundStyle(by: .value("Kind", "In a container"))
-                        BarMark(x: .value("When", b.label), y: .value("Hours", Double(b.other) / 3600))
-                            .foregroundStyle(by: .value("Kind", "Other"))
-                    }
-                }
-                .chartForegroundStyleScale(["In a container": Color.accentColor, "Other": Color.gray.opacity(0.45)])
+    // MARK: elenchi
+
+    /// Riga del registro: nome, barra sottile, durata in colonna.
+    func ledger(_ name: String, share: Double, secs: Int) -> some View {
+        HStack(spacing: 8) {
+            Text(name).lineLimit(1).frame(width: 30, alignment: .leading)
+            GeometryReader { g in
+                Capsule().fill(Color.primary.opacity(0.3)).frame(width: secs > 0 ? max(2, g.size.width * share) : 0, height: 4)
+                    .frame(maxHeight: .infinity, alignment: .center)
             }
-        } else { ProgressView() }
+            Dur(secs: secs)
+        }
     }
 
-    @ViewBuilder var shares: some View {
+    @ViewBuilder var weekdays: some View {
         if let st = store.stats {
-            VStack(alignment: .leading, spacing: 12) {  // uno sopra l altro: etichette intere
-                Chart(st.by_container, id: \.name) { b in
-                    BarMark(x: .value("Container", store.display(b.name)), y: .value("Hours", Double(b.secs) / 3600))
-                        .foregroundStyle(b.name == "other" ? Color.gray.opacity(0.45) : Color.accentColor)
-                        .annotation(position: .top) {
-                            Text("\(st.total > 0 ? Int(Double(b.secs) / Double(st.total) * 100 + 0.5) : 0)%")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                }
-                Chart(st.by_weekday, id: \.day) { d in
-                    BarMark(x: .value("Day", d.day), y: .value("Hours", Double(d.avg) / 3600))
-                        .foregroundStyle(Color.accentColor)
-                        .annotation(position: .top) {
-                            // ore intere: 11h43m -> 12, sotto la mezz'ora "<1"
-                            Text(d.avg == 0 ? "" : d.avg < 1800 ? "<1" : "\(Int(Double(d.avg) / 3600 + 0.5))")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
+            let most = Double(max(1, st.by_weekday.map(\.avg).max() ?? 1))
+            VStack(spacing: 0) {
+                ForEach(st.by_weekday, id: \.day) { d in
+                    ledger(d.day, share: Double(d.avg) / most, secs: d.avg)
+                        .frame(maxHeight: 24)  // si stringono con la finestra
                 }
             }
+            .help("Only days with at least 30 minutes")
         } else { ProgressView() }
     }
 
     @ViewBuilder var top: some View {
         if let st = store.stats {
-            ScrollView {
+            GeometryReader { g in  // l'altezza la decide il grafico: solo le voci che ci stanno intere
                 VStack(spacing: 4) {
-                    ForEach(st.top, id: \.self) { t in
-                        HStack {
+                    ForEach(st.top.prefix(Int((g.size.height + 4) / 24)), id: \.self) { t in
+                        HStack(spacing: 8) {
                             Image(systemName: kindIcon[t.kind] ?? "questionmark").opacity(0.6).frame(width: 16)
                             Text(t.kind == "path" ? shortPath(t.value) : t.value)
                                 .lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            Text(fmtDur(t.secs)).foregroundStyle(.secondary).monospacedDigit()
+                            Spacer(minLength: 0)
+                            Dur(secs: t.secs)
                         }
+                        .frame(height: 20)
                     }
                 }
             }
         } else { ProgressView() }
     }
-
-    func kpi(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.system(size: 24, weight: .semibold)).monospacedDigit()
-        }
-    }
 }
 
-/// Ultimi 12 mesi come 12 mini-calendari (4×3) che riempiono il riquadro.
-struct HeatmapView: View {
+/// Un mese a punti: una riga per giorno, un punto per ora, il colore del container prevalente.
+struct DotMatrix: View {
     @ObservedObject var store: Store
-    static let iso: DateFormatter = {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"; return f
-    }()
-    static let nice: DateFormatter = {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "EEE MMM d"; return f
-    }()
-    static let month: DateFormatter = {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "MMM yyyy"; return f
-    }()
+    @State private var spot: (day: Int, slot: Int)?
+    static let iso = formatter("yyyy-MM-dd"), nice = formatter("EEE d MMM"), row = formatter("EEE d"), month = formatter("MMMM yyyy")
+    static let left: CGFloat = 52, foot: CGFloat = 20, slots = 24  // colonna dei giorni, riga delle ore
 
-    func level(_ secs: Int) -> Double {
-        switch secs {
-        case 0: return 0
-        case ..<(3 * 3600): return 0.3
-        case ..<(6 * 3600): return 0.55
-        case ..<(9 * 3600): return 0.8
-        default: return 1
-        }
+    static func formatter(_ f: String) -> DateFormatter {
+        let d = DateFormatter(); d.locale = Locale(identifier: "en_US_POSIX"); d.dateFormat = f; return d
     }
 
-    func color(_ s: Int) -> Color { s > 0 ? Color.accentColor.opacity(level(s)) : Color.primary.opacity(0.07) }
+    /// Tutti i giorni del mese a schermo.
+    var days: [Date] {
+        guard let h = store.heat, let a = Self.iso.date(from: h.from), let b = Self.iso.date(from: h.to) else { return [] }
+        let cal = Calendar(identifier: .gregorian)
+        return (0...(cal.dateComponents([.day], from: a, to: b).day ?? 0)).compactMap { cal.date(byAdding: .day, value: $0, to: a) }
+    }
 
     var body: some View {
-        if store.heat == nil {
-            ProgressView().controlSize(.small)
-        } else {
-            let secs = Dictionary((store.heat?.days ?? []).map { ($0.date, $0.secs) }, uniquingKeysWith: +)
-            let cal = Calendar(identifier: .gregorian)
-            let today = cal.startOfDay(for: Date())
-            let thisMonth = cal.date(from: cal.dateComponents([.year, .month], from: today))!
-            VStack(spacing: 6) {
+        let days = days
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 4) {
+                Button { store.stepMonth(-1) } label: { Image(systemName: "chevron.left").frame(width: 20, height: 20) }
+                    .disabled((store.heat?.first ?? "") >= (store.heat?.from ?? "")).help("Previous month")
+                Button { store.stepMonth(1) } label: { Image(systemName: "chevron.right").frame(width: 20, height: 20) }
+                    .disabled(store.month == 0).help("Next month")
+                Text(title(days)).font(.system(size: 13, weight: .medium)).padding(.leading, 4)
+                Text(fmtDur((store.heat?.days ?? []).reduce(0) { $0 + $1.secs })).foregroundStyle(.secondary).padding(.leading, 4)
+            }
+            .buttonStyle(.borderless).lineLimit(1)
+            Text(detail(days)).font(.system(size: 11)).foregroundStyle(spot == nil ? .secondary : .primary).lineLimit(1)
+            if let heat = store.heat {
                 GeometryReader { g in
-                    let gap: CGFloat = 12, sp: CGFloat = 2
-                    let w = ((g.size.width - 3 * gap) / 4 - 6 * sp) / 7
-                    let h = ((g.size.height - 2 * gap) / 3 - 14 - 5 * sp) / 6
-                    let cell = max(3, min(w, h))
-                    Grid(horizontalSpacing: gap, verticalSpacing: gap) {
-                        ForEach(0..<3, id: \.self) { row in
-                            GridRow {
-                                ForEach(0..<4, id: \.self) { col in
-                                    let m = cal.date(byAdding: .month, value: row * 4 + col - 11, to: thisMonth)!
-                                    month(m, cal: cal, today: today, secs: secs, cell: cell, sp: sp)
-                                }
-                            }
-                        }
-                    }
-                    .frame(width: g.size.width, height: g.size.height)
+                    grid(heat, days, px: max(1, g.size.width - Self.left) / CGFloat(Self.slots),
+                         py: max(1, g.size.height - Self.foot) / CGFloat(max(1, days.count)))
                 }
-                HStack(spacing: 3) {
-                    Spacer()
-                    Text("Less").font(.caption2).foregroundStyle(.secondary)
-                    ForEach([0, 1, 4, 7, 10], id: \.self) { h in
-                        RoundedRectangle(cornerRadius: 2).fill(color(h * 3600)).frame(width: 9, height: 9)
-                    }
-                    Text("More · 0 · <3h · <6h · <9h · 9h+").font(.caption2).foregroundStyle(.secondary)
-                }
+            } else {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }
 
-    func month(_ m: Date, cal: Calendar, today: Date, secs: [String: Int], cell: CGFloat, sp: CGFloat) -> some View {
-        let n = cal.range(of: .day, in: .month, for: m)!.count
-        let lead = (cal.component(.weekday, from: m) + 5) % 7  // lunedi' = 0
-        return VStack(alignment: .leading, spacing: sp) {
-            Text(Self.month.string(from: m)).font(.system(size: 10)).foregroundStyle(.secondary).frame(height: 12)
-            ForEach(0..<6, id: \.self) { r in
-                HStack(spacing: sp) {
-                    ForEach(0..<7, id: \.self) { c in
-                        let d = r * 7 + c - lead + 1
-                        if d >= 1 && d <= n, let day = cal.date(byAdding: .day, value: d - 1, to: m), day <= today {
-                            let key = Self.iso.string(from: day)
-                            let s = secs[key] ?? 0
-                            RoundedRectangle(cornerRadius: 2).fill(color(s))
-                                .frame(width: cell, height: cell)
-                                .help("\(Self.nice.string(from: day)) · \(fmtDur(s))")
-                                .onTapGesture { store.jump(to: key) }
-                        } else {
-                            Color.clear.frame(width: cell, height: cell)
-                        }
-                    }
+    func title(_ days: [Date]) -> String { days.first.map { Self.month.string(from: $0) } ?? "…" }
+
+    func detail(_ days: [Date]) -> String {
+        guard let s = spot, let heat = store.heat, days.indices.contains(s.day) else { return "Click a day to open it" }
+        let d = days[s.day], day = heat.days.first { $0.date == Self.iso.string(from: d) }
+        let n = day?.slots[s.slot] ?? -1
+        return Self.nice.string(from: d) + String(format: " %02d:00", s.slot)
+            + " · \(n < 0 ? "–" : store.display(heat.names[n])) · \(fmtDur(day?.secs ?? 0)) that day"
+    }
+
+    func grid(_ heat: Heat, _ days: [Date], px: CGFloat, py: CGFloat) -> some View {
+        let byDate = Dictionary(heat.days.map { ($0.date, $0.slots) }, uniquingKeysWith: { a, _ in a })
+        let cal = Calendar.current, today = cal.startOfDay(for: Date()), left = Self.left, dot = min(px, py) * 0.6
+        let now = days.firstIndex(of: today), bottom = CGFloat(days.count) * py
+        /// Giorno e ora sotto un punto, se il giorno e' gia' arrivato. Sull'etichetta vale la riga.
+        func hit(_ q: CGPoint) -> (day: Int, slot: Int)? {
+            let i = Int((q.y / py).rounded(.down)), x = Int((max(0, q.x - left) / px).rounded(.down))
+            return days.indices.contains(i) && days[i] <= today && x < Self.slots ? (i, x) : nil
+        }
+        return Canvas { ctx, _ in
+            func text(_ t: String, _ at: CGPoint, bold: Bool = false) {
+                ctx.draw(Text(t).font(.system(size: 10, weight: bold ? .bold : .regular, design: .monospaced))
+                    .foregroundStyle(bold ? Color.accentColor : .secondary), at: at, anchor: .leading)
+            }
+            for h in stride(from: 0, to: 24, by: 3) { text(String(format: "%02d", h), CGPoint(x: left + (CGFloat(h) + 0.5) * px - 6, y: bottom + 12)) }
+            var empty = Path(), dots: [Int: Path] = [:]  // un solo tracciato per colore
+            for (i, d) in days.enumerated() {
+                let slots = byDate[Self.iso.string(from: d)], y = CGFloat(i) * py
+                for x in 0..<Self.slots {
+                    let n = slots?[x] ?? -1
+                    let r = CGRect(x: left + CGFloat(x) * px + (px - dot) / 2, y: y + (py - dot) / 2, width: dot, height: dot)
+                    if n < 0 { empty.addEllipse(in: r) } else { dots[n, default: Path()].addEllipse(in: r) }
+                }
+                // etichette: i lunedi' e oggi; un lunedi' attaccato a oggi cede il posto
+                if i == now || (cal.component(.weekday, from: d) == 2 && abs(i - (now ?? -9)) * Int(py) >= 12) {
+                    text(Self.row.string(from: d), CGPoint(x: 0, y: max(6, y + py / 2)), bold: i == now)
                 }
             }
+            ctx.fill(empty, with: .color(.primary.opacity(0.07)))
+            for (n, path) in dots {
+                let name = heat.names[n]
+                ctx.fill(path, with: .color(store.color(name).opacity(store.lit(name) ? 1 : 0.15)))
+            }
         }
+        .frame(width: left + CGFloat(Self.slots) * px, height: bottom + Self.foot)
+        .overlay(alignment: .topLeading) {  // il giorno sotto il mouse
+            if let s = spot {
+                RoundedRectangle(cornerRadius: 3).stroke(Color.primary.opacity(0.4))
+                    .frame(width: CGFloat(Self.slots) * px, height: py).offset(x: left, y: CGFloat(s.day) * py).allowsHitTesting(false)
+            }
+        }
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            if case .active(let q) = phase { spot = hit(q) } else { spot = nil }
+        }
+        .gesture(SpatialTapGesture().onEnded { t in
+            if let h = hit(t.location) { store.jump(to: Self.iso.string(from: days[h.day])) }
+        })
+        .accessibilityLabel(title(days))
     }
 }

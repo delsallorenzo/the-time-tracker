@@ -190,6 +190,30 @@ def _archived(prj):
     return any(r.get("type") == "archived" for rs in (prj or {}).values() for r in rs)
 
 
+def classifier(ctx, prj, overrides):
+    """classify(campione) -> (container, contesto, eccezione?). Le regole si ripetono identiche
+    su migliaia di righe: ogni combinazione si calcola una volta sola."""
+    arch = sorted({r["value"] for rs in (prj or {}).values() for r in rs
+                   if r.get("type") == "archived" and r.get("value")})
+    memo, days = {}, {}
+
+    def classify(sample):
+        d = sample.get("day")
+        if d not in days:  # eccezioni e archivi validi quel giorno
+            days[d] = ([o for o in overrides or () if d and o["from"] <= d <= o["to"]],
+                       tuple(bool(d) and d >= a for a in arch))
+        ovs, off = days[d]
+        key = (sample["domain"], sample["finder_path"], sample["app_name"], sample["title"],
+               sample["profile"], off)
+        if key not in memo:
+            memo[key] = apply_rules(sample, ctx, prj)
+        p, c = memo[key]
+        o = override_for(sample, d, ovs) if ovs else None
+        return o or p, c, bool(o)
+
+    return classify
+
+
 def summarize_range(db, frm, to, ctx, prj, project=None, unmapped_only=False,
                     overrides=None):
     """Aggregati via SQL (GROUP BY sulle combo distinte): veloce anche su 1M righe.
@@ -203,30 +227,26 @@ def summarize_range(db, frm, to, ctx, prj, project=None, unmapped_only=False,
     con = sqlite3.connect(os.path.expanduser(db))
     try:
         combos = con.execute(
-            f"SELECT kind, domain, finder_path, app_name, title, is_idle, profile, {day}, COUNT(*)"
-            " FROM samples WHERE ts>=? AND ts<=?"
-            f" GROUP BY kind, domain, finder_path, app_name, title, is_idle, profile, {day}",
+            f"SELECT kind, domain, finder_path, app_name, title, profile, {day}, COUNT(*)"
+            " FROM samples WHERE ts>=? AND ts<=? AND is_idle=0"
+            " GROUP BY kind, domain, finder_path, app_name, title, profile, 7",
             (int(frm), int(to))).fetchall()
     finally:
         con.close()
     total, n = 0, 0
     sites, apps, paths, pc, cc, items = {}, {}, {}, {}, {}, {}
-    for kind, domain, path, app, title, idle, profile, d, count in combos:
-        if idle:
-            continue
+    classify = classifier(ctx, prj, ovs)
+    for kind, domain, path, app, title, profile, d, count in combos:
         secs = count * WEIGHT_SECS
         sample = {"domain": domain, "finder_path": path,
                   "app_name": app, "title": title, "profile": profile, "day": d}
-        p, c = apply_rules(sample, ctx, prj)
-        o = override_for(sample, d, ovs)
-        if o:
-            p = o
+        p, c, o = classify(sample)
         item = _item(kind, domain, path, app, title, profile)
         if item and not (project is not None and p != project) \
                 and not (unmapped_only and p != "other"):
             key = item[:2] + (p, item[2])
             secs0, ov0 = items.get(key, (0, False))
-            items[key] = (secs0 + secs, ov0 or bool(o))
+            items[key] = (secs0 + secs, ov0 or o)
         if project is not None and p != project:
             continue
         if unmapped_only and p != "other":
@@ -322,22 +342,24 @@ def summary_json(db, view, now, offset=0):
 def bucket_totals(db, frm, to, prj, overrides, by="day"):
     """{giorno 'YYYY-MM-DD' o ora 'HH': {container: secs}}; eccezioni e regole applicate."""
     day = "date(ts,'unixepoch','localtime')"
-    b = "strftime('%H',ts,'unixepoch','localtime')" if by == "hour" else day
+    # per giorno la data si calcola una volta sola: e' la parte lenta della query
+    b = "strftime('%H',ts,'unixepoch','localtime')" if by == "hour" else "NULL"
     con = sqlite3.connect(os.path.expanduser(db))
     try:
         rows = con.execute(
             f"SELECT {b}, {day}, kind, domain, finder_path, app_name, title, profile, COUNT(*)"
             " FROM samples WHERE ts>=? AND ts<=? AND is_idle=0"
-            f" GROUP BY {b}, {day}, kind, domain, finder_path, app_name, title, profile",
+            " GROUP BY 1, 2, kind, domain, finder_path, app_name, title, profile",
             (int(frm), int(to))).fetchall()
     finally:
         con.close()
     out = {}
+    classify = classifier({}, prj, overrides)
     for bk, d, _kind, domain, path, app, title, profile, count in rows:
         sample = {"domain": domain, "finder_path": path, "app_name": app,
                   "title": title, "profile": profile, "day": d}
-        p = override_for(sample, d, overrides) or apply_rules(sample, {}, prj)[0]
-        cs = out.setdefault(bk, {})
+        p = classify(sample)[0]
+        cs = out.setdefault(bk or d, {})
         cs[p] = cs.get(p, 0) + count * WEIGHT_SECS
     return out
 
@@ -368,19 +390,21 @@ def stats_json(db, view, now, offset=0):
         for k, v in cs.items():
             if k != IGNORED:
                 byc[k] = byc.get(k, 0) + v
+
+    def bar(label, cs):
+        assigned, other = _split(cs)
+        return {"label": label, "assigned": assigned, "other": other}
+
     if view == "daily":
         hours = bucket_totals(db, frm, to, prj, ovs, "hour")
-        bars = [dict(zip(("assigned", "other"), _split(hours.get(f"{h:02d}", {}))),
-                     label=f"{h:02d}") for h in range(24)]
+        bars = [bar(f"{h:02d}", hours.get(f"{h:02d}", {})) for h in range(24)]
     else:
         a, b = (dt.date.fromisoformat(x) for x in period_dates(view, now, offset))
         bars = []
         while a <= b:
             label = f"{WEEKDAYS[a.weekday()]} {a.day}" if view == "weekly" else str(a.day)
-            bars.append(dict(zip(("assigned", "other"), _split(days.get(a.isoformat(), {}))),
-                             label=label))
+            bars.append(bar(label, days.get(a.isoformat(), {})))
             a += dt.timedelta(days=1)
-    bars = [{"label": x["label"], "assigned": x["assigned"], "other": x["other"]} for x in bars]
     wk = {}
     for d, v in active.items():
         wk.setdefault(dt.date.fromisoformat(d).weekday(), []).append(v)
@@ -404,15 +428,54 @@ def stats_json(db, view, now, offset=0):
     }
 
 
-def heatmap_json(db, now):
-    """Tempo per giorno negli ultimi 365 giorni (solo giorni con tempo), ignored escluso."""
+SLOT_SECS = 900  # quarti d'ora: ci sono fusi a mezz'ora, l'ora locale si ricompone dopo
+SLOT_MIN = 120  # sotto i 2 minuti l'ora resta vuota
+
+
+def heatmap_json(db, now, offset=0):
+    """Un mese (solo giorni con tempo), ignored escluso: secondi del giorno e, per ogni
+    ora, il container prevalente (indice in names, -1 = vuota). first = primo giorno registrato."""
+    import datetime as dt
     db = os.path.expanduser(db)
     if not os.path.exists(db):
         return {"error": "DB empty: daemon hasn't written yet"}
-    frm = view_range("daily", now, -364)[0]
-    days = bucket_totals(db, frm, now, load_simple_yaml(containers_path()), _ovs(), "day")
-    return {"days": [{"date": d, "secs": sum(_split(cs))} for d, cs in sorted(days.items())
-                     if sum(_split(cs)) > 0]}
+    start, last = (dt.date.fromisoformat(x) for x in period_dates("monthly", now, offset))
+    frm, to = (time.mktime(d.timetuple()) for d in (start, last + dt.timedelta(days=1)))
+    con = sqlite3.connect(db)
+    try:
+        # si raggruppa per quarto d'ora UTC e si passa all'ora locale qui: date() su ogni riga e' lenta
+        rows = con.execute(
+            f"SELECT ts/{SLOT_SECS}, domain, finder_path, app_name, title, profile, COUNT(*)"
+            " FROM samples WHERE ts>=? AND ts<? AND is_idle=0"
+            " GROUP BY 1, domain, finder_path, app_name, title, profile",
+            (int(frm), int(to))).fetchall()
+        first = con.execute("SELECT MIN(ts) FROM samples").fetchone()[0]
+    finally:
+        con.close()
+    classify = classifier({}, load_simple_yaml(containers_path()), _ovs())
+    local, days = {}, {}
+    for b, domain, path, app, title, profile, count in rows:
+        if b not in local:
+            lt = time.localtime(b * SLOT_SECS)
+            local[b] = time.strftime("%Y-%m-%d", lt), lt.tm_hour
+        d, slot = local[b]
+        c = classify({"domain": domain, "finder_path": path, "app_name": app, "title": title,
+                      "profile": profile, "day": d})[0]
+        if c != IGNORED:
+            cs = days.setdefault(d, {}).setdefault(slot, {})
+            cs[c] = cs.get(c, 0) + count * WEIGHT_SECS
+    names, out = [], []
+    for d, slots in sorted(days.items()):
+        line = [-1] * 24
+        for i, cs in slots.items():
+            if sum(cs.values()) >= SLOT_MIN:
+                top = max(cs, key=cs.get)
+                if top not in names:
+                    names.append(top)
+                line[i] = names.index(top)
+        out.append({"date": d, "secs": sum(sum(cs.values()) for cs in slots.values()), "slots": line})
+    return {"from": start.isoformat(), "to": last.isoformat(),
+            "first": _date(first or now), "names": names, "days": out}
 
 
 PERIODS = ["daily", "weekly", "monthly"]
@@ -647,7 +710,7 @@ def _drop_overrides(cpath, kind, value):
         write_overrides(opath, keep)
 
 
-def move_item(cpath, kind, key, container, scope=""):
+def move_item(cpath, kind, key, container, scope="", backup=True):
     """'Sempre': regola esatta nel target, tolta dagli altri; su 'other' la regola
     viene solo tolta. Le eccezioni della voce spariscono.
     scope = app o sito di un file/pagina: la regola diventa `file` (vince sulle piu' ampie)."""
@@ -662,7 +725,8 @@ def move_item(cpath, kind, key, container, scope=""):
     if name == "other":
         if _bad_value(v):
             return f"unsupported value '{v}': avoid ,{{}}[] and newlines"
-        _backup_containers(cpath)
+        if backup:
+            _backup_containers(cpath)
         current = load_simple_yaml(cpath)
         for n in current:
             current[n] = [r for r in current[n] if r != rule]
@@ -671,7 +735,8 @@ def move_item(cpath, kind, key, container, scope=""):
         _write_containers(cpath, current)
         msg = f"{key.strip()} now always goes to {other_name(current)}"
     else:
-        _backup_containers(cpath)
+        if backup:
+            _backup_containers(cpath)
         msg = containers_add(cpath, name, [(t, v)])
         if "now has" not in msg:
             return msg
@@ -686,7 +751,7 @@ def move_item(cpath, kind, key, container, scope=""):
     return msg
 
 
-def move_period(cpath, kind, key, container, frm, to):
+def move_period(cpath, kind, key, container, frm, to, backup=True):
     """'Solo questo periodo': eccezione voce -> container fra frm e to (incluse)."""
     name = (container or "").strip()
     if kind not in ITEM_FIELD:
@@ -699,7 +764,8 @@ def move_period(cpath, kind, key, container, frm, to):
     if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}", frm or "")
             and re.fullmatch(r"\d{4}-\d{2}-\d{2}", to or "") and frm <= to):
         return "dates must be YYYY-MM-DD with from <= to"
-    _backup_containers(cpath)
+    if backup:
+        _backup_containers(cpath)
     opath = overrides_path_for(cpath)
     write_overrides(opath, load_overrides(opath) + [
         {"from": frm, "to": to, "kind": kind, "value": v, "container": name}])
@@ -1589,7 +1655,7 @@ usage: ttt [command] [options]
   undo               undo the last move/rule change
   daily|weekly|monthly --json [--offset N]   data for the macOS window
   daily|weekly|monthly --stats --json [--offset N]   stats for the macOS window
-  heatmap --json     time per day, last 365 days
+  heatmap --json [--offset N]   time per day and hour, one month
   settings           AI setup for the chat: provider, model, API key
   settings set K V   non-interactive (provider|model|api_key|api_base)
   tail               last 20 samples
@@ -1967,11 +2033,12 @@ def run_cli(argv, db=None):
             return usage
         kind, value, name = pos[:3]
         scope = args[args.index("--in") + 1] if "--in" in args else ""
+        backup = "--no-backup" not in args  # voci successive di una selezione: un solo undo per tutte
         if "--always" in args:
-            return move_item(containers_path(), kind, value, name, scope)
+            return move_item(containers_path(), kind, value, name, scope, backup)
         if "--from" in args and "--to" in args:
             return move_period(containers_path(), kind, value, name,
-                               args[args.index("--from") + 1], args[args.index("--to") + 1])
+                               args[args.index("--from") + 1], args[args.index("--to") + 1], backup)
         return usage
 
 
@@ -2007,7 +2074,8 @@ def run_cli(argv, db=None):
         ])
 
     if cmd == "heatmap":
-        return json.dumps(heatmap_json(db, time.time()))
+        off = int(args[args.index("--offset") + 1]) if "--offset" in args else 0
+        return json.dumps(heatmap_json(db, time.time(), min(0, off)))
 
     if "--json" in args:
         off = int(args[args.index("--offset") + 1]) if "--offset" in args else 0

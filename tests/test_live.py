@@ -131,7 +131,9 @@ def test_second_column_centered_and_rows_spaced(tmp_path):
     assert blanks == 3 and lines[i].strip() != ""
 
 
-def test_footer_anchored_bottom(tmp_path):
+def test_footer_anchored_bottom(tmp_path, monkeypatch):
+    import cli
+    monkeypatch.setattr(cli, "BASE", str(tmp_path))  # mai i container veri di chi lancia i test
     from collect import init_db, write_samples
     import time
     db = str(tmp_path / "h.db")

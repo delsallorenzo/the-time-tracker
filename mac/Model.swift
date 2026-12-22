@@ -7,6 +7,7 @@ struct Item: Codable, Hashable, Identifiable {
     let override: Bool
     let app: String  // app di appartenenza (file e app); vuoto per siti e cartelle
     var id: String { "\(kind)|\(value)|\(container)" }
+    var key: String { id + "|" + app }  // unica anche fra app con file omonimi
 }
 
 struct Bucket: Codable, Hashable {
@@ -37,8 +38,7 @@ enum Row: Hashable {
     case cgroup(name: String, secs: Int)  // raggruppamento di container: capogruppo + i suoi
     case newContainer
     case item(Item, child: Bool = false, parent: Bool = false)  // parent = dentro il gruppo di un'app/sito
-    case app(name: String, secs: Int, container: String?, pinned: Bool, kind: String)  // app/sito con piu' voci: gruppo aperto di default
-    // container/pinned: solo se tutti i file stanno nello stesso container (pinned = tutti per regola)
+    case app(name: String, secs: Int, kind: String)  // app/sito con piu' voci: gruppo aperto di default
     case group(key: String, count: Int, secs: Int)  // voci < 2m, chiuso di default
 }
 
@@ -71,11 +71,24 @@ func shortPath(_ p: String) -> String {
     @Published var collapsedApps = Set(UserDefaults.standard.stringArray(forKey: "collapsedApps") ?? []) {
         didSet { UserDefaults.standard.set(Array(collapsedApps), forKey: "collapsedApps") }
     }
-    @Published var sel: (col: Int, row: Int)? = nil
+    @Published var sel: (col: Int, row: Int)? = nil  // dove sono le frecce
+    /// Voci selezionate (Item.key), come nel Finder: clic una, ⌘ aggiunge o toglie, ⇧ fino a qui.
+    @Published var picked: Set<String> = []
+    private var anchor: String?         // da dove parte ⇧
+    private var base: Set<String> = []  // cosa c'era prima di ⇧
+    /// Colori scelti a mano (container -> posto nella tavolozza); gli altri seguono l'ordine nel file.
+    @Published var colors = UserDefaults.standard.dictionary(forKey: "colors") as? [String: Int] ?? [:] {
+        didSet { UserDefaults.standard.set(colors, forKey: "colors") }
+    }
     @Published var layout = UserDefaults.standard.string(forKey: "layout") ?? "columns" {
         didSet { UserDefaults.standard.set(layout, forKey: "layout"); reload() }
     }
     private var generation = 0
+    @Published var month = 0  // mese del grafico a punti: 0 = corrente, -1 = il precedente
+    // Letture gia' fatte: si mostrano subito e, se il periodo e' ancora in corso, si aggiornano dietro.
+    private var sums: [String: Summary] = [:], statsOf: [String: Stats] = [:]
+    private var heats: [Int: (Heat, Date)] = [:]
+    private var version = 0  // cambia a ogni scrittura: le letture partite prima non entrano in memoria
     private var undoable = 0
     private var clearTask: Task<Void, Never>?
 
@@ -130,26 +143,80 @@ func shortPath(_ p: String) -> String {
         return nil
     }
 
+    /// Chiave di un periodo; con la data di oggi, perche' "-1" domani e' un altro giorno.
+    private func key(_ p: String, _ o: Int) -> String { "\(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)|\(p)|\(o)" }
+
+    /// Dopo una scrittura, o riaprendo la finestra (le regole possono cambiare anche dal terminale).
+    func forget() { version += 1; sums = [:]; statsOf = [:]; heats = [:] }
+
     func reload() {
         generation += 1
-        let gen = generation
-        let args = [period, "--json", "--offset", String(offset)]
-        let wantStats = layout == "stats"
+        let gen = generation, ver = version, k = key(period, offset), past = offset < 0
+        let args = [period, "--json", "--offset", String(offset)], wantStats = layout == "stats"
+        if let s = sums[k] { summary = s; error = nil }
+        if wantStats, let s = statsOf[k] { stats = s }
+        // un periodo passato non cresce: se c'e' gia', basta quello
+        let needSum = !(past && sums[k] != nil), needStats = wantStats && !(past && statsOf[k] != nil)
         Task {
-            let out = await run(args)
-            guard gen == generation else { return }  // risposta vecchia: ignorata
-            if let s = decode(out, Summary.self) { summary = s }
-            if wantStats {
-                let st = await run(args + ["--stats"])
+            async let sum = needSum ? run(args) : nil
+            async let st = needStats ? run(args + ["--stats"]) : nil
+            if let out = await sum {
+                guard gen == generation else { return }  // risposta vecchia: ignorata
+                if let s = decode(out, Summary.self) { summary = s; if ver == version { sums[k] = s } }
+            }
+            if let out = await st {
                 guard gen == generation else { return }
-                if let s = decode(st, Stats.self) { stats = s }
-                if heat == nil, let h = decode(await run(["heatmap", "--json"]), Heat.self) { heat = h }
+                if let s = decode(out, Stats.self) { stats = s; if ver == version { statsOf[k] = s } }
+            }
+            guard gen == generation else { return }
+            if wantStats { await loadHeat() }
+            await prefetch(gen)
+        }
+    }
+
+    private func loadHeat() async {
+        let q = month, ver = version
+        if let (h, at) = heats[q] {
+            heat = h
+            if q < 0 || Date().timeIntervalSince(at) < 600 { return }
+        }
+        let out = await run(["heatmap", "--json", "--offset", String(q)])
+        guard ver == version, let h = decode(out, Heat.self) else { return }
+        heats[q] = (h, Date())
+        if q == month { heat = h }
+    }
+
+    func stepMonth(_ d: Int) { month = min(0, month + d); Task { await loadHeat() } }
+
+    /// Il grafico segue il periodo in alto: mostra il mese in cui cade.
+    private func followPeriod() {
+        let cal = Calendar.current, now = Date()
+        let unit: Calendar.Component = ["weekly": .weekOfYear, "monthly": .month][period] ?? .day
+        guard let d = cal.date(byAdding: unit, value: offset, to: now) else { return }
+        let a = cal.dateComponents([.year, .month], from: d), b = cal.dateComponents([.year, .month], from: now)
+        month = min(0, (a.year! - b.year!) * 12 + a.month! - b.month!)
+    }
+
+    /// Giorno, settimana e mese correnti e il periodo prima di quello a schermo: pronti prima del clic.
+    private func prefetch(_ gen: Int) async {
+        let ver = version, wantStats = layout == "stats"
+        for (p, o) in [("daily", 0), ("weekly", 0), ("monthly", 0), (period, offset - 1)] {
+            let k = key(p, o), args = [p, "--json", "--offset", String(o)]
+            if sums[k] == nil {
+                let out = await run(args)
+                guard gen == generation, ver == version else { return }
+                sums[k] = try? JSONDecoder().decode(Summary.self, from: Data(out.utf8))
+            }
+            if wantStats && statsOf[k] == nil {
+                let out = await run(args + ["--stats"])
+                guard gen == generation, ver == version else { return }
+                statsOf[k] = try? JSONDecoder().decode(Stats.self, from: Data(out.utf8))
             }
         }
     }
 
-    func setPeriod(_ p: String) { period = p; offset = 0; sel = nil; reload() }
-    func step(_ d: Int) { offset = min(0, offset + d); reload() }
+    func setPeriod(_ p: String) { period = p; offset = 0; sel = nil; unpick(); followPeriod(); reload() }
+    func step(_ d: Int) { offset = min(0, offset + d); unpick(); followPeriod(); reload() }
 
     /// Dalla heatmap: vista colonne su quel giorno.
     func jump(to date: String) {
@@ -161,8 +228,10 @@ func shortPath(_ p: String) -> String {
         let days = cal.dateComponents([.day], from: cal.startOfDay(for: d), to: cal.startOfDay(for: Date())).day ?? 0
         period = "daily"
         offset = -max(0, days)
+        followPeriod()
         filter = nil
         sel = nil
+        unpick()
         layout = "columns"  // didSet ricarica
     }
 
@@ -173,10 +242,22 @@ func shortPath(_ p: String) -> String {
         name == "other" ? (summary?.other_name ?? "general") : name
     }
 
+    /// Posto del container nel file: decide il colore, quindi non cambia con periodo o classifica.
+    func slot(_ name: String) -> Int? {
+        (summary?.containers ?? []).filter { $0.name != "other" && $0.name != ignored }
+            .firstIndex { $0.name == name }
+    }
+
+    /// Dove si puo' spostare una voce dal menu del pallino.
+    var targets: [String] {
+        (summary?.containers ?? []).filter { $0.name != ignored && ($0.archived ?? "").isEmpty }.map(\.name)
+    }
+
     /// Voci visibili di un tipo col filtro attuale (ignored solo se è lui il filtro).
     func items(_ kind: String) -> [Item] {
         (summary?.items ?? []).filter {
-            $0.kind == kind && (filter == nil ? $0.container != ignored : filterNames.contains($0.container))
+            // il Finder senza una cartella aperta sta con le cartelle, non fra le app: il suo tempo e' gia' li'
+            ($0.app == "Finder" ? "path" : $0.kind) == kind && (filter == nil ? $0.container != ignored : filterNames.contains($0.container))
         }
     }
 
@@ -206,7 +287,7 @@ func shortPath(_ p: String) -> String {
             if expanded.contains("archive") { first += archived.map { .container($0, child: true) } }
         }
         return [first, grouped(["site", "page"], key: "site"), grouped(["app", "doc"], key: "app"),
-                flat(items("path"), key: "path")]
+                flat(items("path").sorted { $0.secs > $1.secs }, key: "path")]
     }
 
     /// Voci >= 2m, poi il gruppo chiuso con le piccole.
@@ -232,13 +313,10 @@ func shortPath(_ p: String) -> String {
         for a in apps {
             if a.secs < smallSecs { small += a.items; continue }
             if a.items.count == 1 { rows.append(.item(a.items[0])); continue }
-            let cs = Set(a.items.map(\.container))
-            let same = cs.count == 1 ? cs.first : nil
-            rows.append(.app(name: a.name, secs: a.secs, container: same,
-                             pinned: same != nil && same != "other" && a.items.allSatisfy { !$0.override },
-                             kind: kinds[0]))
+            rows.append(.app(name: a.name, secs: a.secs, kind: kinds[0]))
             if !collapsedApps.contains(a.name) {
-                rows += flat(a.items, key: "app:" + a.name, child: true, parent: true)
+                rows += flat(a.items, key: "app:" + a.name, child: true,
+                             parent: a.items.contains { $0.kind == "doc" || $0.kind == "page" })  // diviso solo per container: resta il nome
             }
         }
         if !small.isEmpty {
@@ -250,7 +328,7 @@ func shortPath(_ p: String) -> String {
 
     /// App mostrate come gruppo (con piu' file) nella vista attuale.
     var appGroups: [String] {
-        columns()[1...2].flatMap { $0 }.compactMap { if case .app(let name, _, _, _, _) = $0 { return name } else { return nil } }
+        columns()[1...2].flatMap { $0 }.compactMap { if case .app(let name, _, _) = $0 { return name } else { return nil } }
     }
 
     /// Qualcosa e' aperto? (un'app con i suoi file o un gruppo "under 2m")
@@ -269,15 +347,14 @@ func shortPath(_ p: String) -> String {
     }
 
     /// Blocchi da disegnare con uno sfondo: un'app con i suoi file, o un gruppo "under 2m" con le sue voci.
-    static func blocks(_ rows: [Row]) -> [(range: Range<Int>, group: Bool, key: String)] {
-        var out: [(range: Range<Int>, group: Bool, key: String)] = []
+    static func blocks(_ rows: [Row]) -> [(range: Range<Int>, group: Bool)] {
+        var out: [(range: Range<Int>, group: Bool)] = []
         for (i, row) in rows.enumerated() {
             let starts: Bool, inside: Bool
-            var key = ""
             switch row {
-            case .app(let name, _, _, _, _): starts = true; inside = false; key = name
-            case .group(let k, _, _): starts = !k.hasPrefix("app:"); inside = k.hasPrefix("app:"); key = k
-            case .cgroup(let name, _): starts = true; inside = false; key = "container:" + name
+            case .app: starts = true; inside = false
+            case .group(let k, _, _): starts = !k.hasPrefix("app:"); inside = k.hasPrefix("app:")
+            case .cgroup: starts = true; inside = false
             case .container(_, let child): starts = false; inside = child
             case .item(_, let child, _): starts = false; inside = child
             default: starts = false; inside = false
@@ -285,7 +362,7 @@ func shortPath(_ p: String) -> String {
             if inside, let last = out.last, last.group, last.range.upperBound == i {
                 out[out.count - 1].range = last.range.lowerBound..<(i + 1)
             } else {
-                out.append((i..<(i + 1), starts, key))
+                out.append((i..<(i + 1), starts))
             }
         }
         return out
@@ -295,10 +372,67 @@ func shortPath(_ p: String) -> String {
     func movable(_ row: Row?) -> Item? {
         switch row {
         case .item(let it, _, _)?: return it
-        case .app(let name, let secs, _, _, let kind)?:
+        case .app(let name, let secs, let kind)?:
             return Item(kind: kind, value: name, container: "", secs: secs, override: false, app: name)
         default: return nil
         }
+    }
+
+    // MARK: selezione
+
+    func unpick() { picked = []; base = []; anchor = nil }
+
+    func isPicked(_ row: Row) -> Bool { movable(row).map { picked.contains($0.key) } ?? false }
+
+    /// Su cosa agisce un gesto su questa voce: tutta la selezione se ne fa parte, altrimenti solo lei.
+    func acting(on item: Item) -> [Item] { picked.count > 1 && picked.contains(item.key) ? pickedItems : [item] }
+
+    /// Solo le righe a schermo: una voce selezionata e poi nascosta non si sposta di nascosto.
+    var pickedItems: [Item] { columns().dropFirst().joined().compactMap { movable($0) }.filter { picked.contains($0.key) } }
+
+    /// Clic su una voce o un gruppo. Senza tasti un gruppo si apre o si chiude, come sempre.
+    func click(_ row: Row, col: Int, index: Int, flags: NSEvent.ModifierFlags) {
+        guard let it = movable(row) else { return tap(row, col: col, index: index) }
+        if flags.contains(.shift) {
+            extend(to: index, col: col)
+        } else if flags.contains(.command) {
+            sel = (col, index)
+            picked.formSymmetricDifference([it.key])
+            (anchor, base) = (it.key, picked)
+        } else if case .app = row {
+            tap(row, col: col, index: index)
+        } else {
+            pick(row, col: col, index: index)
+        }
+    }
+
+    private func pick(_ row: Row, col: Int, index: Int) {
+        sel = (col, index)
+        anchor = movable(row)?.key
+        picked = anchor.map { [$0] } ?? []
+        base = picked
+    }
+
+    /// Tutto fra il punto di partenza e questa riga, nella stessa colonna.
+    private func extend(to index: Int, col: Int) {
+        let rows = columns()[col]
+        guard let from = rows.firstIndex(where: { anchor != nil && movable($0)?.key == anchor }) else {
+            return pick(rows[index], col: col, index: index)
+        }
+        sel = (col, index)
+        let range = min(from, index)...max(from, index)
+        picked = base.union(range.compactMap { i in
+            // un gruppo aperto vale per tutti i suoi file: attraversato, entra solo se ci stanno tutti
+            if case .app = rows[i], i != from, i != index {
+                let end = rows[(i + 1)...].firstIndex {
+                    if case .item(_, child: true, _) = $0 { return false }
+                    if case .group(let k, _, _) = $0 { return !k.hasPrefix("app:") }
+                    return true
+                } ?? rows.count
+                if end - 1 > range.upperBound { return nil }
+            }
+            return movable(rows[i])?.key
+        })
     }
 
     func tap(_ row: Row, col: Int, index: Int) {
@@ -312,7 +446,7 @@ func shortPath(_ p: String) -> String {
         case .container(let b, _): filter = b.name
         case .cgroup(let name, _): filter = "group:" + name
         case .group(let key, _, _): toggle(key)
-        case .app(let name, _, _, _, _):
+        case .app(let name, _, _):
             if collapsedApps.contains(name) { collapsedApps.remove(name) } else { collapsedApps.insert(name) }
         case .newContainer: editing = .new(items: [], always: false)  // la riga diventa un campo
         default: break
@@ -342,13 +476,17 @@ func shortPath(_ p: String) -> String {
             if let row = cell(cols, c, r) { tap(row, col: c, index: r) }
             return true
         case 51:  // ⌫ = ignora
-            if let it = movable(cell(cols, c, r)) { move(it, to: ignored, always: shift) }
+            move(pickedItems, to: ignored, always: shift)
+            return true
+        case 53:  // esc
+            if picked.isEmpty { return false }
+            unpick()
             return true
         default:
             return false
         }
         guard cols[c].indices.contains(r) else { return true }
-        sel = (c, r)
+        if shift && c > 0 && (code == 125 || code == 126) { extend(to: r, col: c) } else { pick(cols[c][r], col: c, index: r) }
         if c == 0 {  // nella colonna container la selezione è il filtro
             switch cols[0][r] {
             case .container(let b, _): filter = b.name
@@ -366,29 +504,48 @@ func shortPath(_ p: String) -> String {
 
     // MARK: scritture
 
-    func move(_ item: Item, to container: String, always: Bool) {
-        if !always && item.container == container { return }
+    /// Una o piu' voci insieme: una sola copia di sicurezza, quindi un solo ⌘Z.
+    /// ponytail: un processo ttt per voce; se le selezioni diventano enormi, un comando che le prende tutte.
+    func move(_ items: [Item], to container: String, always: Bool) {
         guard let s = summary else { return }
-        let args = always
-            ? ["move", item.kind, item.value, container, "--always"]
-            : ["move", item.kind, item.value, container, "--from", s.from, "--to", s.to]
-        // file e pagine: la regola "sempre" resta legata alla loro app o sito
-        let scoped = ["doc", "page"].contains(item.kind) ? args + ["--in", item.app] : args
-        write(scoped) { out in
-            if out.hasPrefix("moved") || out.contains("now always goes to") { self.undoable += 1 }
+        var seen: Set<String> = []  // lo stesso file diviso fra due container e' uno spostamento solo
+        let cmds: [[String]] = items.compactMap { item in
+            if !always && item.container == container { return nil }
+            let args = ["move", item.kind, item.value, container]
+                + (always ? ["--always"] : ["--from", s.from, "--to", s.to])
+                // file e pagine: la regola "sempre" resta legata alla loro app o sito
+                + (always && ["doc", "page"].contains(item.kind) ? ["--in", item.app] : [])
+            return seen.insert(args.joined(separator: "\0")).inserted ? args : nil
+        }
+        if cmds.isEmpty { return }
+        unpick()
+        enqueue {
+            var moved = 0, last = "", failed: String?
+            for args in cmds {
+                last = await self.run(args + (moved > 0 ? ["--no-backup"] : []))
+                if last.hasPrefix("moved") || last.contains("now always goes to") { moved += 1 } else { failed = failed ?? last }
+            }
+            if moved > 0 { self.undoable += 1 }
+            self.show(cmds.count == 1 ? last : "moved \(moved) items to '\(self.display(container))'" + (failed.map { ". Not moved: \(cmds.count - moved) (\($0))" } ?? ""))
         }
     }
 
     /// Scritture in fila: due ttt in parallelo perderebbero uno spostamento (read-modify-write).
     private var chain: Task<Void, Never>?
     private func write(_ args: [String], then: @escaping (String) -> Void = { _ in }) {
+        enqueue {
+            let out = await self.run(args)
+            then(out)
+            self.show(out)
+        }
+    }
+
+    private func enqueue(_ work: @escaping @MainActor () async -> Void) {
         let prev = chain
         chain = Task {
             await prev?.value
-            let out = await run(args)
-            then(out)
-            show(out)
-            heat = nil  // i totali sono cambiati
+            await work()
+            forget()  // i totali sono cambiati
             reload()
         }
     }
@@ -401,12 +558,15 @@ func shortPath(_ p: String) -> String {
         if name.isEmpty { return }
         switch e {
         case .rename(let old):
-            if name != display(old) { counted(["containers", "rename", old, name]) }
+            if name != display(old) {
+                colors[name] = colors[old]  // il vecchio nome resta: serve se si annulla
+                counted(["containers", "rename", old, name])
+            }
         case .new(let items, let always):
             if items.isEmpty {
                 counted(["containers", "new", name])
             } else {
-                items.forEach { move($0, to: name, always: always) }  // move crea il container
+                move(items, to: name, always: always)  // move crea il container
             }
         }
     }

@@ -215,3 +215,19 @@ def test_footer_total_excludes_ignored(tmp_path, monkeypatch):
                                                               "container": "ignored"})])
     _label, total, _n = cli.period_total(db, "daily", time.time(), -1)
     assert total == "1m"
+
+
+def test_moves_without_backup_share_one_undo(tmp_path, monkeypatch):
+    """Una selezione spostata insieme si annulla con un solo undo, anche oltre i 20 backup."""
+    import cli
+    monkeypatch.setattr(cli, "history_dir", lambda: str(tmp_path / "h"))
+    c = tmp_path / "containers.yaml"
+    c.write_text("a: [{type: domain, value: x.com}]\n")
+    before = cli.load_simple_yaml(str(c))
+    for i in range(30):
+        cli.move_period(str(c), "site", f"p{i}.com", "a", "2026-07-13", "2026-07-13", backup=i == 0)
+        cli.move_item(str(c), "site", f"q{i}.com", "a", backup=False)
+    assert len(cli.load_overrides(cli.overrides_path_for(str(c)))) == 30
+    cli.containers_undo(str(c))
+    assert cli.load_simple_yaml(str(c)) == before
+    assert cli.load_overrides(cli.overrides_path_for(str(c))) == []

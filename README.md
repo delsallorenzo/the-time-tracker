@@ -7,7 +7,7 @@ the built-in AI chat.
 
 ![Columns: containers, sites, apps and folders for the week](assets/columns.png)
 
-![Stats: totals, share per container, weekdays, top items and a 12-month heatmap](assets/stats.png)
+![Stats: a month by hour, top items and weekdays](assets/stats.png)
 
 <sub>Screenshots use made-up data (`python3 demo.py DIR`).</sub>
 
@@ -86,14 +86,21 @@ The Time Tracker lives in the menu bar: click the total to open the window (it s
 the Dock while the window is open), or open it from Applications. Right-click the total to
 choose what the menu bar shows (total and/or any container), open the terminal UI, or quit.
 
-**Columns**: Containers | Sites | Apps | Folders, each with its total. Click a container
-(or select it with the arrows) to see only its items; "All" clears the filter.
+**Columns**: Sites | Apps | Folders, each with its total, and the containers in a resizable
+sidebar. Click a container (or select it with the arrows) to see only its items (in Stats, to
+highlight it); "All" clears the filter.
 
+- The dot before each item is its container's color: hover it to read the name, click it to
+  choose another container (only this period, or always). The first eight containers, in file
+  order, have their own color; from the ninth on they are gray.
+  Click a dot in the sidebar to pick another color. Items without a project have no
+  dot: an empty one appears when you point at the row.
 - Apps with several documents (After Effects projects, Figma files, Photoshop images…) and
   figma.com in the browser open into groups, one row per file; collapse them with a click or
   all at once with the button in the toolbar. Items under 2 minutes sit in a collapsed group.
-- A 📌 next to the container means the item goes there by a rule (always); without the pin it
-  was moved only for the period you're looking at.
+- A filled dot means the item goes there by a rule (always); a ring means it was moved only for
+  the period you're looking at; groups have no
+  dot: drag them to move all their files.
 - Drag a container onto another to group them (one level); drag it onto "All" to ungroup.
 
 Drag an item onto a container to move it **only for the day/week/month you're looking at**;
@@ -101,8 +108,9 @@ hold **⇧** while dropping to make it a rule (always, history included).
 
 | key | does |
 |---|---|
-| `↑ ↓ ← →` | select (selecting a container filters the columns) |
-| `⌫` / `⇧⌫` | ignore the item (only this period / always) |
+| `⌘ click` / `⇧ click` | add or remove one item / select up to here; then drag, a dot or `⌫` act on all of them |
+| `↑ ↓ ← →` | select (selecting a container filters the columns); `⇧↑ ⇧↓` extend, `esc` clears |
+| `⌫` / `⇧⌫` | ignore the selection (only this period / always) |
 | `enter` | open a group, filter by a container |
 | `⌘Z` | undo the window's last change |
 
@@ -114,9 +122,9 @@ stays, new time goes to `general` until you reassign it; unarchive turns them ba
 
 Time in `ignored` is never counted.
 
-**Stats**: total, average per active day (≥ 30 min), bars per hour/day, share per
-container, average per weekday, top items and a GitHub-style heatmap of the last 12
-months (click a day to open it). After updating, run `ttt menubar off && ttt menubar on` once.
+**Stats**: one month at a time, the one of the period on screen: a row per day, a dot per hour,
+in the color of the main container (click a day to open it). Below, the top items of the
+period and the average per weekday (days with at least 30 min). After updating, run `ttt menubar off && ttt menubar on` once.
 
 ## Containers and rules
 
@@ -154,7 +162,7 @@ ttt undo                undo the last move (rules and per-period moves)
 ttt export CONTAINER [--from D --to D]   CSV: date,container,kind,item,minutes
 ttt daily|weekly|monthly --json [--offset N]   data for the macOS window
 ttt daily|weekly|monthly --stats --json [--offset N]   stats for the window
-ttt heatmap --json      time per day, last 365 days
+ttt heatmap --json [--offset N]   time per day and hour, one month
 ttt settings [set KEY VALUE]
 ttt tail | doctor | prune [--days N]
 ttt tracker on|off | menubar on|off
@@ -178,7 +186,7 @@ python3 -m venv .venv && .venv/bin/pip install pytest
 
 `import_chronoid.py` is a one-off importer for a Chronoid backup, kept for reference.
 `demo.py DIR` builds a year of fake data for screenshots and manual tests
-(`HOME=DIR/home ./menubar --snapshot out.png -layout columns -period weekly`).
+(`HOME=DIR/home ./menubar --snapshot out.png -layout columns -period weekly`, add `-dark 1` for dark mode).
 
 ## License
 

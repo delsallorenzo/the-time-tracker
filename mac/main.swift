@@ -70,6 +70,7 @@ func menubarTitle(_ t: (total: Int, containers: [(String, Int)])?) -> String {
         // --snapshot FILE: PNG della finestra dopo 3 s e uscita (verifica senza permessi di schermo)
         if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
             let path = CommandLine.arguments[i + 1]
+            if UserDefaults.standard.bool(forKey: "dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }  // -dark 1
             openWindow()
             // -keys "125,125,s18": tasti simulati (s = con ⇧) prima dello scatto, per le verifiche
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
@@ -82,18 +83,13 @@ func menubarTitle(_ t: (total: Int, containers: [(String, Int)])?) -> String {
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
                 MainActor.assumeIsolated {
-                    guard let v = self.window?.contentView, let layer = v.layer else { exit(1) }
-                    let sc = self.window?.backingScaleFactor ?? 2
-                    let w = Int(v.bounds.width * sc), h = Int(v.bounds.height * sc)
-                    guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                                              space: CGColorSpaceCreateDeviceRGB(),
-                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { exit(1) }
-                    ctx.setFillColor(NSColor.windowBackgroundColor.cgColor)
-                    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-                    ctx.translateBy(x: 0, y: CGFloat(h)); ctx.scaleBy(x: sc, y: -sc)
-                    layer.render(in: ctx)
-                    let rep = NSBitmapImageRep(cgImage: ctx.makeImage()!)
-                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                    // la finestra intera (toolbar compresa): di una finestra propria non serve il permesso di schermo
+                    typealias Shot = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+                    guard let w = self.window, let f = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage"),
+                          let img = unsafeBitCast(f, to: Shot.self)(.null, 8, UInt32(w.windowNumber), 1 | 8)?.takeRetainedValue()
+                    else { exit(1) }
+                    try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?
+                        .write(to: URL(fileURLWithPath: path))
                     exit(0)
                 }
             }
@@ -105,7 +101,7 @@ func menubarTitle(_ t: (total: Int, containers: [(String, Int)])?) -> String {
             last = await Task.detached { today() }.value
             item.button?.title = menubarTitle(last)
         }
-        if window?.isVisible == true { store.reload() }
+        if window?.isVisible == true && store.offset == 0 { store.reload() }  // i periodi passati non crescono
     }
 
     @objc func clicked() {
@@ -191,7 +187,9 @@ func menubarTitle(_ t: (total: Int, containers: [(String, Int)])?) -> String {
                    NSMenuItem(title: "Hide \(name)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"),
                    NSMenuItem(title: "Quit \(name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")])
         // Edit: serve a copia/incolla nel campo "New container" (⌘Z resta l'annulla della finestra)
-        sub("Edit", [NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"),
+        let undo = NSMenuItem(title: "Undo Move", action: #selector(undoMove), keyEquivalent: "z")
+        undo.target = self
+        sub("Edit", [undo, .separator(), NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"),
                      NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"),
                      NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"),
                      NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")])
@@ -200,16 +198,24 @@ func menubarTitle(_ t: (total: Int, containers: [(String, Int)])?) -> String {
         return main
     }
 
+    @objc func undoMove() {
+        if let t = window?.firstResponder as? NSText { t.undoManager?.undo() } else { store.undo() }  // in un campo: il testo
+    }
+
     func openWindow() {
         NSApp.setActivationPolicy(.regular)  // con la finestra aperta l'app sta nel Dock
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 560),
-                             styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 760),
+                             styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                              backing: .buffered, defer: false)
             w.title = "TTT"
             w.isReleasedWhenClosed = false
             w.delegate = self
-            w.contentView = NSHostingView(rootView: ContentView(store: store))
+            let host = NSHostingView(rootView: ContentView(store: store))
+            host.sceneBridgingOptions = [.toolbars]  // la toolbar SwiftUI diventa quella di sistema (Liquid Glass)
+            w.contentView = host
+            w.titleVisibility = .hidden
+            w.toolbarStyle = .unified
             w.setFrameAutosaveName("ttt.window")
             if w.frame.origin == .zero { w.center() }
             window = w
@@ -223,6 +229,7 @@ func menubarTitle(_ t: (total: Int, containers: [(String, Int)])?) -> String {
                 }
             }
         }
+        store.forget()
         store.reload()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)

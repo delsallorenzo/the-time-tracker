@@ -2,7 +2,7 @@
 # Costruisce dist/TheTimeTracker.dmg: app autonoma (codice Python dentro il bundle, dati in ~/.usage).
 set -e
 cd "$(dirname "$0")/.."
-swiftc -O mac/*.swift -o menubar
+swiftc -O -target arm64-apple-macosx14.0 mac/*.swift -o menubar  # senza -target gira solo sul macOS di chi compila
 APP="dist/The Time Tracker.app"
 rm -rf dist && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist/dmg
 cp menubar "$APP/Contents/MacOS/TTT"

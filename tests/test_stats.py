@@ -65,12 +65,50 @@ def test_stats_excludes_ignored(tmp_path, monkeypatch):
     assert [t["value"] for t in s["top"]] == ["y.com"]
 
 
-def test_heatmap_last_year(tmp_path, monkeypatch):
+def test_heatmap_one_month(tmp_path, monkeypatch):
     from cli import heatmap_json
     db = _base(tmp_path, monkeypatch)
-    now = time.time()
-    yday = time.strftime("%Y-%m-%d", time.localtime(now - 86400))
-    old = time.strftime("%Y-%m-%d", time.localtime(now - 400 * 86400))
-    _seed(db, yday, domain="x.com")
-    _seed(db, old, domain="x.com")
-    assert heatmap_json(db, now) == {"days": [{"date": yday, "secs": 60}]}
+    _seed(db, "2026-10-31", n=6, domain="x.com")
+    _seed(db, "2026-11-01", n=6, domain="x.com")
+    slots = [-1] * 24  # 30 s: il giorno conta, l'ora resta vuota
+    now, prev = heatmap_json(db, WED), heatmap_json(db, WED, -1)
+    assert now == {"from": "2026-11-01", "to": "2026-11-30", "first": "2026-10-31", "names": [],
+                   "days": [{"date": "2026-11-01", "secs": 30, "slots": slots}]}
+    assert (prev["from"], prev["to"]) == ("2026-10-01", "2026-10-31")
+    assert [d["date"] for d in prev["days"]] == ["2026-10-31"]
+    assert heatmap_json(db, WED, -11)["from"] == "2025-12-01"  # a cavallo dell'anno
+
+
+def test_heatmap_slots_show_main_container(tmp_path, monkeypatch):
+    from cli import heatmap_json
+    from collect import init_db, write_samples
+    db = _base(tmp_path, monkeypatch)
+    init_db(db)
+    row = {"is_idle": 0, "app_name": "Dia", "kind": "browser", "success": "ok"}
+    t = _ts("2026-11-24", 10) + 1800  # 10:30
+    write_samples(db, [dict(row, ts=t + i * 5, domain="x.com" if i < 40 else "github.com") for i in range(90)])
+    h = heatmap_json(db, WED)
+    day = h["days"][0]
+    assert day["secs"] == 450 and h["names"] == ["work"]
+    assert day["slots"][10] == 0 and sum(x >= 0 for x in day["slots"]) == 1
+
+
+def test_classifier_matches_plain_rules():
+    """Il risultato ricordato e' lo stesso del calcolo riga per riga, anche a cavallo di
+    un archivio e di un'eccezione."""
+    from cli import classifier
+    from match import apply_rules
+    from overrides import override_for
+    prj = {"acme": [{"type": "domain", "value": "acme.com"}, {"type": "archived", "value": "2026-11-24"}],
+           "web": [{"type": "domain", "value": ".com"}]}
+    ovs = [{"from": "2026-11-25", "to": "2026-11-25", "kind": "site", "value": "acme.com",
+            "container": "personal"}]
+    classify = classifier({}, prj, ovs)
+    got = []
+    for day in ("2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", None):
+        s = {"domain": "acme.com", "finder_path": None, "app_name": "Dia", "title": "x",
+             "profile": None, "day": day}
+        o = override_for(s, day, ovs)
+        assert classify(s) == (o or apply_rules(s, {}, prj)[0], "other", bool(o))
+        got.append(classify(s)[0])
+    assert got == ["acme", "web", "personal", "web", "acme"]
